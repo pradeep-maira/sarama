@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -491,7 +490,7 @@ func (c *consumerGroup) joinSync(ctx context.Context, topics []string, held *hel
 		}
 
 		for _, partitions := range claims {
-			sort.Sort(int32Slice(partitions))
+			slices.Sort(partitions)
 		}
 	}
 

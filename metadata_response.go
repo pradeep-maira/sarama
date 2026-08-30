@@ -22,7 +22,14 @@ type PartitionMetadata struct {
 	OfflineReplicas []int32
 }
 
-func (p *PartitionMetadata) decode(pd packetDecoder, version int16) (err error) {
+func (p *PartitionMetadata) decode(pd packetDecoder, version int16) error {
+	return p.decodeWithArena(pd, version, nil)
+}
+
+// decodeWithArena decodes a partition, drawing its replica/ISR/offline-replica
+// slices from arena when one is supplied. A nil arena falls back to a separate
+// allocation per array.
+func (p *PartitionMetadata) decodeWithArena(pd packetDecoder, version int16, arena *int32Arena) (err error) {
 	p.Version = version
 	p.Err, err = pd.getKError()
 	if err != nil {
@@ -43,18 +50,18 @@ func (p *PartitionMetadata) decode(pd packetDecoder, version int16) (err error) 
 		}
 	}
 
-	p.Replicas, err = pd.getInt32Array()
+	p.Replicas, err = arena.getInt32Array(pd)
 	if err != nil {
 		return err
 	}
 
-	p.Isr, err = pd.getInt32Array()
+	p.Isr, err = arena.getInt32Array(pd)
 	if err != nil {
 		return err
 	}
 
 	if p.Version >= 5 {
-		p.OfflineReplicas, err = pd.getInt32Array()
+		p.OfflineReplicas, err = arena.getInt32Array(pd)
 		if err != nil {
 			return err
 		}
@@ -113,7 +120,14 @@ type TopicMetadata struct {
 	TopicAuthorizedOperations int32 // Only valid for Version >= 8
 }
 
-func (t *TopicMetadata) decode(pd packetDecoder, version int16) (err error) {
+func (t *TopicMetadata) decode(pd packetDecoder, version int16) error {
+	return t.decodeWithArena(pd, version, nil)
+}
+
+// decodeWithArena decodes a topic, drawing the int32 arrays of its partitions
+// from arena when one is supplied. A nil arena falls back to a separate
+// allocation per array.
+func (t *TopicMetadata) decodeWithArena(pd packetDecoder, version int16, arena *int32Arena) (err error) {
 	t.Version = version
 	t.Err, err = pd.getKError()
 	if err != nil {
@@ -146,10 +160,17 @@ func (t *TopicMetadata) decode(pd packetDecoder, version int16) (err error) {
 	if n < 0 {
 		return errInvalidArrayLength
 	}
+	// Allocate the partitions of a topic as one slab, and draw the int32 arrays
+	// they hold from the response-wide arena: everything decoded here has the
+	// same lifetime, so there is no reason to pay an allocation each. This
+	// matters on a full metadata refresh, where a cluster with hundreds of
+	// topics would otherwise produce tens of thousands of tiny short-lived
+	// objects for the GC to walk.
 	t.Partitions = make([]*PartitionMetadata, n)
+	blocks := make([]PartitionMetadata, n)
 	for i := range n {
-		block := &PartitionMetadata{}
-		if err := block.decode(pd, t.Version); err != nil {
+		block := &blocks[i]
+		if err := block.decodeWithArena(pd, t.Version, arena); err != nil {
 			return err
 		}
 		t.Partitions[i] = block
@@ -271,9 +292,11 @@ func (r *MetadataResponse) decode(pd packetDecoder, version int16) (err error) {
 	}
 
 	r.Topics = make([]*TopicMetadata, topicArrayLen)
+	topicBlocks := make([]TopicMetadata, topicArrayLen)
+	arena := &int32Arena{}
 	for i := range topicArrayLen {
-		r.Topics[i] = new(TopicMetadata)
-		err = r.Topics[i].decode(pd, version)
+		r.Topics[i] = &topicBlocks[i]
+		err = r.Topics[i].decodeWithArena(pd, version, arena)
 		if err != nil {
 			return err
 		}

@@ -37,6 +37,14 @@ type packetDecoder interface {
 	getNullableString() (*string, error)
 	getInt32Array() ([]int32, error)
 	getNullableInt32Array() ([]int32, error)
+	// getInt32ArrayLen consumes the length prefix of an int32 array and reports
+	// how many elements follow, having validated that they are all present. It
+	// lets callers that decode very many small arrays supply their own backing
+	// storage (see int32Arena) instead of paying an allocation per array.
+	getInt32ArrayLen() (int, error)
+	// readInt32s fills dst with the elements of an array whose length was
+	// already consumed by getInt32ArrayLen.
+	readInt32s(dst []int32)
 	getInt64Array() ([]int64, error)
 	getStringArray() ([]string, error)
 
