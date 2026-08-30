@@ -266,6 +266,29 @@ func (rd *realDecoder) getInt32Array() ([]int32, error) {
 	return ret, err
 }
 
+func (rd *realDecoder) getInt32ArrayLen() (int, error) {
+	n, err := rd.getArrayLength()
+	if err != nil {
+		return 0, err
+	}
+	if n < 0 {
+		// a null array, which getInt32Array also rejects
+		return 0, errInvalidArrayLength
+	}
+	if rd.remaining()/4 < n {
+		rd.off = len(rd.raw)
+		return 0, ErrInsufficientData
+	}
+	return n, nil
+}
+
+func (rd *realDecoder) readInt32s(dst []int32) {
+	for i := range dst {
+		dst[i] = int32(binary.BigEndian.Uint32(rd.raw[rd.off:]))
+		rd.off += 4
+	}
+}
+
 func (rd *realDecoder) getInt64Array() ([]int64, error) {
 	n, err := rd.getArrayLength()
 	if err != nil {
@@ -559,6 +582,23 @@ func (rd *realFlexibleDecoder) getInt32Array() ([]int32, error) {
 		return nil, errInvalidArrayLength
 	}
 	return ret, err
+}
+
+func (rd *realFlexibleDecoder) getInt32ArrayLen() (int, error) {
+	n, err := rd.getUVarint()
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		// a null array, which getInt32Array also rejects
+		return 0, errInvalidArrayLength
+	}
+	arrayLength := n - 1
+	if uint64(rd.remaining()/4) < arrayLength { //nolint:gosec // G115 - remaining() is non-negative
+		rd.off = len(rd.raw)
+		return 0, ErrInsufficientData
+	}
+	return int(arrayLength), nil //nolint:gosec // G115 - value bounded by remaining() above
 }
 
 func (rd *realFlexibleDecoder) getNullableInt32Array() ([]int32, error) {

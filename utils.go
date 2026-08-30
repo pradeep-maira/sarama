@@ -17,20 +17,6 @@ const (
 type none struct{}
 
 // make []int32 sortable so we can sort partition numbers
-type int32Slice []int32
-
-func (slice int32Slice) Len() int {
-	return len(slice)
-}
-
-func (slice int32Slice) Less(i, j int) bool {
-	return slice[i] < slice[j]
-}
-
-func (slice int32Slice) Swap(i, j int) {
-	slice[i], slice[j] = slice[j], slice[i]
-}
-
 func dupInt32Slice(input []int32) []int32 {
 	ret := make([]int32, 0, len(input))
 	ret = append(ret, input...)

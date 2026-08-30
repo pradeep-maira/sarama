@@ -1,13 +1,13 @@
 package sarama
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
 	"math/rand"
 	"net"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -155,12 +155,12 @@ type client struct {
 	seedBrokers []*Broker
 	deadSeeds   []*Broker
 
-	controllerID            int32                                   // cluster controller broker id
-	brokers                 map[int32]*Broker                       // maps broker ids to brokers
-	metadata                map[string]map[int32]*PartitionMetadata // maps topics to partition ids to metadata
-	metadataTopics          map[string]none                         // topics that need to collect metadata
-	coordinators            map[string]int32                        // Maps consumer group names to coordinating broker IDs
-	transactionCoordinators map[string]int32                        // Maps transaction ids to coordinating broker IDs
+	controllerID            int32                      // cluster controller broker id
+	brokers                 map[int32]*Broker          // maps broker ids to brokers
+	metadata                map[string]topicPartitions // maps topics to their partition metadata, indexed by partition id
+	metadataTopics          map[string]none            // topics that need to collect metadata
+	coordinators            map[string]int32           // Maps consumer group names to coordinating broker IDs
+	transactionCoordinators map[string]int32           // Maps transaction ids to coordinating broker IDs
 
 	// If the number of partitions is large, we can get some churn calling cachedPartitions,
 	// so the result is cached.  It is important to update this value whenever metadata is changed
@@ -200,7 +200,7 @@ func NewClient(addrs []string, conf *Config) (Client, error) {
 		closer:                  make(chan none),
 		closed:                  make(chan none),
 		brokers:                 make(map[int32]*Broker),
-		metadata:                make(map[string]map[int32]*PartitionMetadata),
+		metadata:                make(map[string]topicPartitions),
 		metadataTopics:          make(map[string]none),
 		cachedPartitionsResults: make(map[string][maxPartitionIndex][]int32),
 		coordinators:            make(map[string]int32),
@@ -827,16 +827,33 @@ const (
 	maxPartitionIndex
 )
 
+// topicPartitions holds a topic's partition metadata sorted by partition ID.
+//
+// This used to be a map[int32]*PartitionMetadata per topic, but on a cluster
+// with hundreds of topics that is hundreds of maps -- roughly 1.2KB of map
+// overhead each, held for the lifetime of the client, to index a handful of
+// pointers that are already contiguous in memory. A sorted slice indexes the
+// same data in one allocation, and a binary search over the tens of partitions
+// a topic typically has is no slower than hashing the key.
+type topicPartitions []*PartitionMetadata
+
+// get returns the metadata for a partition, or nil if the topic has no such
+// partition.
+func (tp topicPartitions) get(partitionID int32) *PartitionMetadata {
+	i, found := slices.BinarySearchFunc(tp, partitionID, func(pm *PartitionMetadata, id int32) int {
+		return cmp.Compare(pm.ID, id)
+	})
+	if !found {
+		return nil
+	}
+	return tp[i]
+}
+
 func (client *client) cachedMetadata(topic string, partitionID int32) *PartitionMetadata {
 	client.lock.RLock()
 	defer client.lock.RUnlock()
 
-	partitions := client.metadata[topic]
-	if partitions != nil {
-		return partitions[partitionID]
-	}
-
-	return nil
+	return client.metadata[topic].get(partitionID)
 }
 
 func (client *client) cachedPartitions(topic string, partitionSet partitionType) []int32 {
@@ -851,43 +868,62 @@ func (client *client) cachedPartitions(topic string, partitionSet partitionType)
 	return partitions[partitionSet]
 }
 
-func (client *client) setPartitionCache(topic string, partitionSet partitionType) []int32 {
-	partitions := client.metadata[topic]
-
-	if partitions == nil {
-		return nil
+// buildPartitionCaches builds the cached all/writable partition ID lists for a
+// topic. Both lists come out of a single backing array, and in the common case
+// where no partition is mid-election the writable list is a copy of the sorted
+// all list rather than a second filter-and-sort.
+func buildPartitionCaches(partitions []*PartitionMetadata) (all, writable []int32) {
+	n := len(partitions)
+	if n == 0 {
+		// Non-nil: getPartitions distinguishes "topic exists but has no usable
+		// partitions" from "no such topic" by the nil-ness of the cached slice.
+		return []int32{}, []int32{}
 	}
 
-	ret := make([]int32, 0, len(partitions))
+	buf := make([]int32, n, 2*n)
+	anyLeaderless := false
+	for i, partition := range partitions {
+		buf[i] = partition.ID
+		if errors.Is(partition.Err, ErrLeaderNotAvailable) {
+			anyLeaderless = true
+		}
+	}
+
+	all = buf[0:n:n]
+	slices.Sort(all)
+
+	if !anyLeaderless {
+		writable = buf[n : n+n : n+n]
+		copy(writable, all)
+		return all, writable
+	}
+
+	writable = buf[n:n:cap(buf)]
 	for _, partition := range partitions {
-		if partitionSet == writablePartitions && errors.Is(partition.Err, ErrLeaderNotAvailable) {
+		if errors.Is(partition.Err, ErrLeaderNotAvailable) {
 			continue
 		}
-		ret = append(ret, partition.ID)
+		writable = append(writable, partition.ID)
 	}
-
-	sort.Sort(int32Slice(ret))
-	return ret
+	writable = writable[:len(writable):len(writable)]
+	slices.Sort(writable)
+	return all, writable
 }
 
 func (client *client) cachedLeader(topic string, partitionID int32) (*Broker, int32, error) {
 	client.lock.RLock()
 	defer client.lock.RUnlock()
 
-	partitions := client.metadata[topic]
-	if partitions != nil {
-		metadata, ok := partitions[partitionID]
-		if ok {
-			if errors.Is(metadata.Err, ErrLeaderNotAvailable) {
-				return nil, -1, ErrLeaderNotAvailable
-			}
-			b := client.brokers[metadata.Leader]
-			if b == nil {
-				return nil, -1, ErrLeaderNotAvailable
-			}
-			_ = b.Open(client.conf)
-			return b, metadata.LeaderEpoch, nil
+	if metadata := client.metadata[topic].get(partitionID); metadata != nil {
+		if errors.Is(metadata.Err, ErrLeaderNotAvailable) {
+			return nil, -1, ErrLeaderNotAvailable
 		}
+		b := client.brokers[metadata.Leader]
+		if b == nil {
+			return nil, -1, ErrLeaderNotAvailable
+		}
+		_ = b.Open(client.conf)
+		return b, metadata.LeaderEpoch, nil
 	}
 
 	return nil, -1, ErrUnknownTopicOrPartition
@@ -1103,9 +1139,12 @@ func (client *client) updateMetadata(data *MetadataResponse, allKnownMetaData bo
 	client.controllerID = data.ControllerID
 
 	if allKnownMetaData {
-		client.metadata = make(map[string]map[int32]*PartitionMetadata)
-		client.metadataTopics = make(map[string]none)
-		client.cachedPartitionsResults = make(map[string][maxPartitionIndex][]int32)
+		// Size the replacements up front: on a cluster with hundreds of topics,
+		// letting these grow from empty costs a rehash of every entry at each
+		// doubling.
+		client.metadata = make(map[string]topicPartitions, len(data.Topics))
+		client.metadataTopics = make(map[string]none, len(data.Topics))
+		client.cachedPartitionsResults = make(map[string][maxPartitionIndex][]int32, len(data.Topics))
 	}
 	topicErrs := make(refreshError)
 	retry := false
@@ -1113,9 +1152,7 @@ func (client *client) updateMetadata(data *MetadataResponse, allKnownMetaData bo
 		// topics must be added firstly to `metadataTopics` to guarantee that all
 		// requested topics must be recorded to keep them trackable for periodically
 		// metadata refresh.
-		if _, exists := client.metadataTopics[topic.Name]; !exists {
-			client.metadataTopics[topic.Name] = none{}
-		}
+		client.metadataTopics[topic.Name] = none{}
 		delete(client.metadata, topic.Name)
 		delete(client.cachedPartitionsResults, topic.Name)
 
@@ -1138,9 +1175,15 @@ func (client *client) updateMetadata(data *MetadataResponse, allKnownMetaData bo
 			continue
 		}
 
-		client.metadata[topic.Name] = make(map[int32]*PartitionMetadata, len(topic.Partitions))
+		// Copy rather than alias the response's slice, so sorting for lookup
+		// does not reorder the caller's MetadataResponse.
+		partitions := make(topicPartitions, len(topic.Partitions))
+		copy(partitions, topic.Partitions)
+		slices.SortFunc(partitions, func(a, b *PartitionMetadata) int {
+			return cmp.Compare(a.ID, b.ID)
+		})
+		client.metadata[topic.Name] = partitions
 		for _, partition := range topic.Partitions {
-			client.metadata[topic.Name][partition.ID] = partition
 			if errors.Is(partition.Err, ErrLeaderNotAvailable) {
 				topicErrs.addError(topic.Name, partition.Err)
 				retry = true
@@ -1148,8 +1191,7 @@ func (client *client) updateMetadata(data *MetadataResponse, allKnownMetaData bo
 		}
 
 		var partitionCache [maxPartitionIndex][]int32
-		partitionCache[allPartitions] = client.setPartitionCache(topic.Name, allPartitions)
-		partitionCache[writablePartitions] = client.setPartitionCache(topic.Name, writablePartitions)
+		partitionCache[allPartitions], partitionCache[writablePartitions] = buildPartitionCaches(topic.Partitions)
 		client.cachedPartitionsResults[topic.Name] = partitionCache
 	}
 
@@ -1341,7 +1383,7 @@ func (client *client) PartitionNotReadable(topic string, partition int32) bool {
 	client.lock.RLock()
 	defer client.lock.RUnlock()
 
-	pm := client.metadata[topic][partition]
+	pm := client.metadata[topic].get(partition)
 	if pm == nil {
 		return true
 	}
